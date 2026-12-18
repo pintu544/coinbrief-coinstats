@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { buildBrief, getMarketPulse } from "../../../lib/brief-service.js";
 import { dispatchMcp, MCP_TOOLS } from "../../../lib/mcp.js";
 import { allowsBriefRequest } from "../../../lib/rate-limit.js";
+import { parseIntent } from "../../../lib/agent.js";
 
 export const runtime = "nodejs";
 
@@ -32,8 +33,11 @@ export async function POST(request) {
 	}
 	const isNotification = body && typeof body === "object" && !Object.hasOwn(body, "id");
 	if (!isNotification) {
-		const wallet = body?.method === "tools/call" && body?.params?.name === "wallet_xray";
-		if (!allowsBriefRequest(ip, Date.now(), wallet ? 4 : 1))
+		const tool = body?.method === "tools/call" ? body?.params?.name : "";
+		const question = body?.params?.arguments?.question || "";
+		const intent = parseIntent(question).intent;
+		const cost = tool === "defi_xray" || intent === "defi-xray" ? 10 : tool === "wallet_timeline" || intent === "wallet-timeline" ? 8 : tool === "prediction_gaps" || intent === "prediction-gaps" ? 2 : tool === "wallet_xray" || intent === "wallet-xray" ? 4 : 1;
+		if (!allowsBriefRequest(ip, Date.now(), cost))
 			return NextResponse.json({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32000, message: "Too many requests." } }, { status: 429 });
 	}
 	const response = await dispatchMcp(body, async (name, args) => {
@@ -47,6 +51,9 @@ export async function POST(request) {
 				address: args.address,
 				chain: args.chain || "auto",
 			});
+		if (name === "prediction_gaps") return buildBrief({ question: "prediction gaps" });
+		if (name === "wallet_timeline") return buildBrief({ question: "wallet timeline history", address: args.address, date: args.date });
+		if (name === "defi_xray") return buildBrief({ question: "defi xray", address: args.address });
 		throw new Error("Tool execution failed");
 	});
 	if (response === null) return new NextResponse(null, { status: 202 });

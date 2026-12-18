@@ -9,7 +9,7 @@ import {
 } from './lib/agent.js';
 import { dispatchMcp, MCP_TOOLS } from './lib/mcp.js';
 import { allowsBriefRequest } from './lib/rate-limit.js';
-import { buildBrief, clearLiveRequestCache, cleanNewsText, getMarketPulse } from './lib/brief-service.js';
+import { buildBrief, clearLiveRequestCache, cleanNewsText, computeWalletDelta, getMarketPulse, normalizePredictionEvents, summarizeDefi } from './lib/brief-service.js';
 
 test('intent parser recognizes supported intents and preserves precedence',()=>{
   assert.equal(parseIntent('show movers').intent,'top-movers');
@@ -155,7 +155,63 @@ test('MCP initialize echoes protocol version and exposes the tool contract',asyn
   assert.deepEqual(initialized.result,{protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'coinbrief',version:'1.1.0'}});
   for(const version of ['2025-03-26','2025-06-18','2024-11-05'])assert.equal((await dispatchMcp({jsonrpc:'2.0',id:10,method:'initialize',params:{protocolVersion:version}},()=>{})).result.protocolVersion,version);
   const listing=await dispatchMcp({jsonrpc:'2.0',id:2,method:'tools/list'},()=>{});
-  assert.deepEqual(listing.result.tools,MCP_TOOLS);assert.deepEqual(MCP_TOOLS.map(tool=>tool.name),['market_pulse','market_sentiment','coin_brief','wallet_xray']);
+  assert.deepEqual(listing.result.tools,MCP_TOOLS);assert.deepEqual(MCP_TOOLS.map(tool=>tool.name),['market_pulse','market_sentiment','coin_brief','wallet_xray','prediction_gaps','wallet_timeline','defi_xray']);
+});
+
+test('prediction event normalization scales prices, sorts by gap, and filters invalid or equal pairs',()=>{
+  const events=normalizePredictionEvents({events:[
+    {title:'Small gap',venues:[{name:'Polymarket',price:0.5},{name:'Kalshi',price:0.47}]},
+    {title:'Large gap',endDate:'2027-01-01',volume24hr:1200,venues:[{name:'Kalshi',price:65},{name:'Polymarket',price:0.55}]},
+    {title:'No gap',venues:[{name:'Polymarket',price:0.4},{name:'Kalshi',price:40}]},
+    {title:'Bad price',venues:[{name:'Polymarket',price:101},{name:'Kalshi',price:0.2}]},
+    {title:'Zero is valid',venues:[{venue:'Polymarket',price:0},{venue:'Kalshi',price:0.2}]},
+    {title:'Same event markets',markets:[{name:'Yes',price:0.6},{name:'No',price:0.4}]},
+    {title:'Yes no object',prices:{yes:0.6,no:0.4}},
+  ]});
+  assert.deepEqual(events.map(x=>x.title),['Zero is valid','Large gap','Small gap']);
+  assert.equal(events[1].price1,0.65);assert.equal(events[1].price2,0.55);assert.ok(Math.abs(events[1].gapPp-10)<1e-9);
+  assert.equal(events[1].volume24hr,1200);assert.equal(events[1].endDate,'2027-01-01');
+  assert.equal(events[0].price1,0);
+});
+
+test('prediction event normalization parses verified CoinStats pair legs',()=>{
+  const fixture={success:true,data:[{
+    title:'Wrapper title',source:'polymarket',volume24hr:900,endDate:'2027-06-01',venueCount:2,
+    pair:{question:'Will the candidate win?',volume24hr:1200,consensusYes:0.15,venues:['polymarket','kalshi'],
+      legs:[
+        {venue:'polymarket',yesPrice:0.036,noPrice:0.964,volume24hr:700,liquidity:5000,endDate:'2027-05-31'},
+        {venue:'kalshi',yesPrice:0.265,noPrice:0.735,volume24hr:500,liquidity:3000,endDate:'2027-06-01'},
+      ],
+      aggregate:{consensusYes:0.15,spread:0.229,venueCount:2,comparable:true},
+    },
+  }],meta:{total:1,limit:20,offset:0,hasMore:false}};
+  const events=normalizePredictionEvents(fixture);
+  assert.equal(events.length,1);
+  const {gapPp,...normalized}=events[0];
+  assert.deepEqual(normalized,{title:'Will the candidate win?',venue1:'polymarket',venue2:'kalshi',price1:0.036,price2:0.265,volume24hr:1200,endDate:'2027-06-01',liquidity:null});
+  assert.ok(Math.abs(gapPp-22.9)<1e-9);
+});
+
+test('wallet timeline delta handles wrapped historical and chart values plus unavailable values',()=>{
+  assert.deepEqual(computeWalletDelta({data:{totalUsd:'80'}},{result:[[1,90,0,0],[2,100,0,0]]}),{thenUsd:80,currentUsd:100,deltaUsd:20,deltaPct:25});
+  assert.deepEqual(computeWalletDelta({data:{totalUsd:'80'}},{result:[[1,'not-a-value',95,0]]}),{thenUsd:80,currentUsd:95,deltaUsd:15,deltaPct:18.75});
+  assert.deepEqual(computeWalletDelta({valueUsd:50},{current:{valueUsd:45}}),{thenUsd:50,currentUsd:45,deltaUsd:-5,deltaPct:-10});
+  assert.deepEqual(computeWalletDelta({},{}),{thenUsd:null,currentUsd:null,deltaUsd:null,deltaPct:null});
+});
+
+test('DeFi summary totals priced positions and reports top protocol concentration',()=>{
+  const result=summarizeDefi([{name:'Aave',investments:[{assets:[{valueUsd:60},{amount:2,priceUsd:5}]}]},{name:'Uniswap',investments:[{assets:[{usdValue:30}]}]},{name:'Unpriced',investments:[{assets:[{}]}]}]);
+  assert.equal(result.totalUsd,100);assert.equal(result.protocols.length,2);assert.equal(result.protocols[0].name,'Aave');
+  assert.equal(result.topProtocolPct,70);assert.equal(result.protocols[1].pct,30);
+  assert.deepEqual(summarizeDefi([]),{totalUsd:0,topProtocolPct:0,protocols:[]});
+  assert.deepEqual(Object.keys(result.protocols[0]).sort(),['name','pct','value']);
+});
+
+test('intent routes explicit prediction gaps and timeline phrasing only',()=>{
+  assert.notEqual(parseIntent('bitcoin price prediction').intent,'prediction-gaps');
+  assert.equal(parseIntent('polymarket gaps').intent,'prediction-gaps');
+  assert.notEqual(parseIntent('history 0x0000000000000000000000000000000000000001').intent,'wallet-timeline');
+  assert.equal(parseIntent('wallet timeline 0x0000000000000000000000000000000000000001').intent,'wallet-timeline');
 });
 
 test('MCP calls dispatch through the injected runner and return structured content',async()=>{
@@ -164,6 +220,35 @@ test('MCP calls dispatch through the injected runner and return structured conte
   assert.deepEqual(calls,[['coin_brief',{question:'market overview'}]]);
   assert.deepEqual(response.result.structuredContent,{intent:'coin_brief',synthetic:true,liveData:false});
   assert.equal(response.result.content[0].text,JSON.stringify(response.result.structuredContent));assert.equal(response.result.isError,false);
+});
+
+test('MCP validates the new tools and prediction_gaps accepts no arguments',async()=>{
+  const address='0x'+'a'.repeat(40), calls=[];
+  const runner=async(name,args)=>{calls.push([name,args]);return {ok:true};};
+  const ok=await dispatchMcp({jsonrpc:'2.0',id:31,method:'tools/call',params:{name:'prediction_gaps',arguments:{}}},runner);
+  assert.equal(ok.result.isError,false);assert.deepEqual(calls,[['prediction_gaps',{}]]);
+  for(const arguments_ of [{extra:true}]) {
+    const bad=await dispatchMcp({jsonrpc:'2.0',id:32,method:'tools/call',params:{name:'prediction_gaps',arguments:arguments_}},runner);
+    assert.equal(bad.error.code,-32602);
+  }
+  for(const name of ['wallet_timeline','defi_xray']) {
+    const badAddress=await dispatchMcp({jsonrpc:'2.0',id:33,method:'tools/call',params:{name,arguments:{address:'not-an-address'}}},runner);
+    assert.equal(badAddress.error.code,-32602);
+  }
+  for(const date of ['2026-02-30','2099-01-01','yesterday']) {
+    const badDate=await dispatchMcp({jsonrpc:'2.0',id:34,method:'tools/call',params:{name:'wallet_timeline',arguments:{address,date}}},runner);
+    assert.equal(badDate.error.code,-32602);
+  }
+  assert.equal(calls.length,1);
+});
+
+test('MCP blocks seed phrases and private keys for timeline and DeFi tools',async()=>{
+  const secrets=['word '.repeat(11)+'word','ab'.repeat(32)];
+  for(const name of ['wallet_timeline','defi_xray']) for(const address of secrets) {
+    const response=await dispatchMcp({jsonrpc:'2.0',id:35,method:'tools/call',params:{name,arguments:{address}}},()=>assert.fail('secret reached tool runner'));
+    assert.equal(response.error.code,-32602);
+    assert.match(response.error.message,/Invalid params/);
+  }
 });
 
 test('MCP reports tool failures, protocol errors, and notifications distinctly',async()=>{
@@ -333,3 +418,45 @@ test('wallet request trims address and bypasses the live cache',async()=>{
   assert.equal(calls.length,2);
   assert.ok(calls.every(url=>decodeURIComponent(url).includes('address=0x'+'a'.repeat(40))));
 });
+
+test('timeline and DeFi intents reject seed phrases and private keys without upstream requests',async()=>{
+  let calls=0;
+  await withUpstream(async()=>{calls++;throw Error('must not fetch');},async()=>{
+    const secrets=['word '.repeat(11)+'word','ab'.repeat(32)];
+    for(const question of ['wallet timeline history','defi xray']) for(const address of secrets) {
+      const brief=await buildBrief({question,address});
+      assert.ok(brief.findings.some(row=>/Never enter a seed phrase or private key/.test(row)));
+    }
+  });
+  assert.equal(calls,0);
+});
+
+test('wallet timeline requests daily P/L history and preserves array rows',async()=>{
+  const calls=[];
+  await withUpstream(async url=>{
+    const parsed=new URL(url);calls.push(parsed);
+    if(parsed.pathname.endsWith('/wallet/balance/historical'))return jsonResponse({totalUsd:80});
+    if(parsed.pathname.endsWith('/wallet/chart'))return jsonResponse({result:[[1700000000,90,0,0],[1700086400,100,0,0]]});
+    if(parsed.pathname.endsWith('/wallet/pl/history'))return jsonResponse({result:[[1700000000,1.5,2.5,3.5]]});
+    if(parsed.pathname.endsWith('/wallet/transactions'))return jsonResponse([]);
+    if(parsed.pathname.endsWith('/wallet/status'))return jsonResponse({status:'ok'});
+    throw Error(`unexpected ${parsed.pathname}`);
+  },async()=>{
+    const brief=await buildBrief({question:'wallet timeline history',address:'0x'+'a'.repeat(40),date:'2026-01-01'});
+    assert.equal(brief.timeline.currentUsd,100);
+    assert.deepEqual(brief.timeline.profitLossHistory,[[1700000000,1.5,2.5,3.5]]);
+  });
+  const historyRequest=calls.find(url=>url.pathname.endsWith('/wallet/pl/history'));
+  assert.equal(historyRequest.searchParams.get('interval'),'daily');
+});
+
+test('DeFi brief preserves failed chains and summarizes protocol concentration',async()=>withUpstream(async url=>{
+  assert.equal(new URL(url).pathname,'/v1/wallet/defi');
+  return jsonResponse({protocols:[{name:'Aave',investments:[{assets:[{valueUsd:75}]}]},{name:'Uniswap',investments:[{assets:[{valueUsd:25}]}]}],failedChains:['polygon',{chain:'arbitrum'}]});
+},async()=>{
+  const brief=await buildBrief({question:'defi xray',address:'0x'+'a'.repeat(40)});
+  assert.deepEqual(brief.defi.failedChains,['polygon',{chain:'arbitrum'}]);
+  assert.equal(brief.defi.totalUsd,100);assert.equal(brief.defi.topProtocolPct,75);
+  assert.ok(brief.findings.some(row=>row.includes('Chain failed: polygon')));
+  assert.ok(brief.findings.some(row=>row.includes('Chain failed: arbitrum')));
+}));

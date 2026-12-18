@@ -28,7 +28,8 @@ export async function POST(request) {
 			{ error: "Send a question as JSON." },
 			{ status: 400 },
 		);
-	const cost = body.address || parseIntent(body.question || "").intent === "wallet-xray" ? 4 : 1;
+	const intent = parseIntent(body.question || "").intent;
+	const cost = intent === "defi-xray" ? 10 : intent === "wallet-timeline" ? 8 : body.address || intent === "wallet-xray" ? 4 : intent === "prediction-gaps" ? 2 : 1;
 	if (!allowsBriefRequest(clientIp(request), Date.now(), cost))
 		return NextResponse.json({ error: "Too many brief requests. Try again in a minute." }, { status: 429 });
 	try {
