@@ -1,14 +1,335 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {briefProvenance,capParams,normalizeCoin,parseIntent,responseList,riskFlags,syntheticDataShown,toMarkdown,updateWatchlist,validateWatchlist} from './lib/agent.js';
-import {allowsBriefRequest} from './lib/rate-limit.js';
-test('intent planner recognizes supported intents',()=>{assert.equal(parseIntent('show movers').intent,'top-movers');assert.equal(parseIntent('BTC').intent,'coin-lookup');assert.equal(parseIntent('BTC vs ETH').intent,'compare');assert.equal(parseIntent('market overview').intent,'market-overview');assert.equal(parseIntent('latest news').intent,'news');assert.equal(parseIntent('my watchlist').intent,'watchlist-risk')});
-test('coin-specific questions outrank latest, cap, and overview words',()=>{assert.deepEqual(parseIntent('What is the latest bitcoin price?').params.ids,['bitcoin']);assert.equal(parseIntent('bitcoin market cap').intent,'coin-lookup');assert.deepEqual(parseIntent('solana overview').params.ids,['solana'])});
-test('recognizes common top market coins and reports unknown coin lookups honestly',()=>{for(const symbol of ['BNB','XRP','ADA','AVAX','LINK','DOT','LTC','ATOM','XLM','HBAR'])assert.equal(parseIntent(symbol).intent,'coin-lookup');assert.equal(parseIntent('latest pepe price').intent,'unsupported-coin');assert.equal(parseIntent('pepe market cap').intent,'unsupported-coin')});
+import {
+  briefProvenance, capParams, chartSeries, detectChain, exchangeBreadth,
+  normalizeCoin, normalizeFearGreed, normalizeMarkets, parseIntent, responseList, responseMode,
+  riskFlags, sentimentBalance, syntheticDataShown, toMarkdown, truncateAddress,
+  updateWatchlist, validateWalletAddress, validateWatchlist, walletAllocations,
+  breadthStats, regimeLabel, STABLECOIN_SYMBOLS
+} from './lib/agent.js';
+import { dispatchMcp, MCP_TOOLS } from './lib/mcp.js';
+import { allowsBriefRequest } from './lib/rate-limit.js';
+import { buildBrief, clearLiveRequestCache, cleanNewsText, getMarketPulse } from './lib/brief-service.js';
+
+test('intent parser recognizes supported intents and preserves precedence',()=>{
+  assert.equal(parseIntent('show movers').intent,'top-movers');
+  assert.equal(parseIntent('BTC').intent,'coin-lookup');
+  assert.equal(parseIntent('BTC vs ETH').intent,'compare');
+  assert.equal(parseIntent('market overview').intent,'market-overview');
+  assert.equal(parseIntent('latest news').intent,'news');
+  assert.equal(parseIntent('trending headlines').intent,'trending-news');
+  assert.equal(parseIntent('trending crypto headlines').intent,'trending-news');
+  assert.equal(parseIntent('biggest losers today').intent,'top-movers');
+  assert.equal(parseIntent('total market cap').intent,'market-overview');
+  assert.equal(parseIntent('latest headlines for today').intent,'news');
+  assert.equal(parseIntent('top movers in the near term').intent,'top-movers');
+  assert.equal(parseIntent('latest news etc').intent,'news');
+  assert.equal(parseIntent('NEAR price').intent,'coin-lookup');
+  assert.equal(parseIntent('link price').intent,'coin-lookup');
+  assert.equal(parseIntent('my watchlist').intent,'watchlist-risk');
+  assert.equal(parseIntent('wallet x-ray bitcoin').intent,'wallet-xray');
+  assert.equal(parseIntent('bitcoin sentiment').intent,'sentiment');
+  assert.equal(parseIntent('bitcoin vs ethereum sentiment').intent,'sentiment');
+  assert.equal(parseIntent('bitcoin vs ethereum').intent,'compare');
+  assert.equal(parseIntent('bitcoin watchlist').intent,'coin-lookup');
+  assert.equal(parseIntent('trending news versus bitcoin').intent,'trending-news');
+});
+
+test('coin-specific questions and unknown coin requests remain bounded',()=>{
+  assert.deepEqual(parseIntent('What is the latest bitcoin price?').params.ids,['bitcoin']);
+  assert.equal(parseIntent('bitcoin market cap').intent,'coin-lookup');
+  assert.deepEqual(parseIntent('solana overview').params.ids,['solana']);
+  for(const symbol of ['BNB','XRP','ADA','AVAX','LINK','DOT','LTC','ATOM','XLM','HBAR'])assert.equal(parseIntent(symbol).intent,'coin-lookup');
+  assert.equal(parseIntent('latest pepe price').intent,'unsupported-coin');
+  assert.equal(parseIntent('pepe market cap').intent,'unsupported-coin');
+});
+
 test('params are allowlisted and capped',()=>assert.deepEqual(capParams({limit:999,ids:['BTC','ok','x'.repeat(41)],currency:'CAD'}),{limit:50,currency:'USD',ids:['BTC','ok']}));
 test('risk flags surface large move, thin volume, and rank',()=>assert.equal(riskFlags({priceChange1d:12,volume:2,marketCap:500,rank:120}).length,3));
-test('markdown export includes findings and provenance',()=>{const md=toMarkdown({headline:'Demo',findings:['BTC +2%'],risks:[],sources:['Synthetic'],freshness:'now',disclaimer:'Not advice'});assert.match(md,/BTC \+2%/);assert.match(md,/Synthetic/)});
-test('watchlist toggles a coin',()=>{const coin={id:'btc',name:'Bitcoin',symbol:'BTC'};assert.deepEqual(updateWatchlist([],coin),[coin]);assert.deepEqual(updateWatchlist([coin],coin),[])});
-test('server watchlist validation accepts only bounded coin ids',()=>assert.deepEqual(validateWatchlist(['bitcoin','../bad',{},'ethereum']),['bitcoin','ethereum']));
-test('unexpected upstream shapes trigger labelled synthetic fallback only when demo data is shown',()=>{assert.equal(responseList({result:{items:[]}},'coins'),null);assert.equal(normalizeCoin({id:'bitcoin',name:'Bitcoin',symbol:'BTC',price:'invalid'}),null);assert.equal(syntheticDataShown({coins:[],items:[]}),false);assert.equal(syntheticDataShown({items:[{title:'Demo article'}]}),true);assert.deepEqual(briefProvenance(true),{headline:'Demo dataset — synthetic data',source:'Synthetic demo dataset',freshness:'Demo dataset · fixed sample values, not current market data'})});
-test('brief rate limit allows 20 requests per IP and resets after one minute',()=>{const ip='rate-limit-test-ip';for(let i=0;i<20;i++)assert.equal(allowsBriefRequest(ip,1_000),true);assert.equal(allowsBriefRequest(ip,1_000),false);assert.equal(allowsBriefRequest(ip,61_000),true)});
+
+test('markdown export includes findings, metrics, allocations, and provenance',()=>{
+  const md=toMarkdown({headline:'Demo',findings:['BTC +2%'],risks:[],sources:['Synthetic'],freshness:'now',disclaimer:'Not advice',metrics:[{label:'Fear & Greed',value:62}],allocations:[{symbol:'BTC',name:'Bitcoin',valueUsd:20,pct:100}]});
+  assert.match(md,/BTC \+2%/);assert.match(md,/Synthetic/);assert.match(md,/Fear & Greed: 62/);assert.match(md,/BTC \(Bitcoin\): \$20\.00 — 100\.00%/);
+  const other=toMarkdown({headline:'Wallet',findings:[],risks:[],sources:[],freshness:'now',disclaimer:'',allocations:[{symbol:'OTHER',name:'Other holdings (3)',valueUsd:12,pct:5}]});
+  assert.match(other,/OTHER \(Other holdings \(3\)\): \$12\.00 — 5\.00%/);
+});
+
+test('watchlist toggles a coin and accepts only bounded ids',()=>{
+  const coin={id:'btc',name:'Bitcoin',symbol:'BTC'};
+  assert.deepEqual(updateWatchlist([],coin),[coin]);assert.deepEqual(updateWatchlist([coin],coin),[]);
+  assert.deepEqual(validateWatchlist(['bitcoin','../bad',{},'ethereum']),['bitcoin','ethereum']);
+});
+
+test('response and coin normalizers accept documented and wrapped shapes',()=>{
+  assert.deepEqual(responseList({result:[1,2]},'coins'),[1,2]);
+  assert.deepEqual(responseList({news:[1]},'news'),[1]);
+  assert.equal(responseList({result:{items:[]}},'coins'),null);
+  assert.equal(normalizeCoin({coin:{id:'bitcoin',name:'Bitcoin',symbol:'BTC',price:'10'}}).price,'10');
+  assert.equal(normalizeCoin({id:'bitcoin',name:'Bitcoin',symbol:'BTC',price:'invalid'}),null);
+});
+
+test('market and fear normalizers parse CoinStats documented objects',()=>{
+  assert.deepEqual(normalizeMarkets({marketCap:'1000',volume:250,btcDominance:'53.1',marketCapChange:'-1.2'}),{marketCap:1000,volume24h:250,btcDominance:53.1,marketCapChange:-1.2});
+  assert.equal(normalizeMarkets([{marketCap:1}]),null);
+  assert.deepEqual(normalizeFearGreed({now:{value:'66',value_classification:'Greed'},yesterday:{value:'60'},lastWeek:{value:'45'}}),{value:66,classification:'Greed',yesterday:60,lastWeek:45});
+  assert.equal(normalizeFearGreed({now:{value:'bad'}}).value,null);
+});
+
+test('breadth, deterministic regime, and sentiment balance handle empty and mixed values',()=>{
+  assert.deepEqual(breadthStats([{priceChange1d:2},{priceChange1d:-2},{priceChange1d:0},{priceChange1d:'bad'}]),{advancers:1,decliners:1,flat:1,medianChange1d:0});
+  assert.equal(regimeLabel({marketCapChange:2},{advancers:4,decliners:1},{value:70}),'Risk-on');
+  assert.equal(regimeLabel({marketCapChange:-2},{advancers:1,decliners:4},{value:30}),'Risk-off');
+  assert.equal(regimeLabel(null,null,null),'Mixed');
+  assert.deepEqual(sentimentBalance([1,2,3],[4]),{bullish:3,bearish:1,balancePct:50});
+  assert.deepEqual(sentimentBalance(),{bullish:0,bearish:0,balancePct:0});
+});
+
+test('wallet validation detects supported address formats and chain mismatches',()=>{
+  const evm='0x'+'a'.repeat(40),btc='1BoatSLRHtKNngkdXEeobR76b53LETtpyT',sol='2'.repeat(32);
+  assert.equal(detectChain(evm),'ethereum');assert.equal(detectChain(btc),'bitcoin');assert.equal(detectChain(sol),'solana');assert.equal(detectChain('bad'),null);
+  assert.deepEqual(validateWalletAddress(evm),{valid:true,chain:'ethereum'});
+  assert.deepEqual(validateWalletAddress(evm,'polygon-wallet'),{valid:true,chain:'polygon-wallet'});
+  assert.deepEqual(validateWalletAddress(btc,'bitcoin'),{valid:true,chain:'bitcoin'});
+  assert.deepEqual(validateWalletAddress(sol,'ethereum'),{valid:false,chain:'ethereum'});
+  assert.deepEqual(validateWalletAddress('0x123','auto'),{valid:false,chain:'ethereum'});
+  const mixed='AbCdEfGhJkMnPqRsTuVwXyZ123456789ABCDEFGHJKM';
+  assert.equal(parseIntent(`wallet x-ray ${mixed}`).params.address,mixed);
+  assert.equal(validateWalletAddress('word '.repeat(12).trim()).reason,'secret');
+  assert.equal(validateWalletAddress('a'.repeat(64)).reason,'secret');
+  assert.equal(validateWalletAddress(null).valid,false);
+});
+
+test('wallet allocations compute explicit and amount-times-price values without inventing missing values',()=>{
+  const result=walletAllocations([
+    {symbol:'BTC',name:'Bitcoin',amount:1,price:100,valueUsd:'100'},
+    {symbol:'USDC',amount:50,priceUsd:1},
+    {symbol:'DUST',valueUsd:0.5},
+    {symbol:'ALT',valueUsd:'invalid',usdValue:10},
+    {symbol:'NOPE',amount:2},
+    {symbol:'BAD',valueUsd:'not-a-number'}
+  ]);
+  assert.equal(result.totalUsd,160.5);assert.equal(result.allocations.length,4);assert.equal(result.top1Pct,100/160.5*100);assert.ok(Math.abs(result.top3Pct-(160/160.5*100))<1e-9);assert.equal(result.stableSharePct,50/160.5*100);assert.equal(result.dustCount,1);assert.ok(result.hhi>0);
+  assert.equal(walletAllocations([{symbol:'bad',amount:2}]).allocations.length,0);
+});
+
+test('wallet allocations cap display at top ten plus Other while calculating metrics over all holdings',()=>{
+  const holdings=Array.from({length:12},(_,i)=>({symbol:i===10?'usdf':`C${i}`,name:`Coin ${i}`,valueUsd:i===11?0.5:12-i}));
+  const result=walletAllocations(holdings);
+  assert.equal(result.holdingCount,12);assert.equal(result.allocations.length,11);
+  assert.deepEqual(result.allocations.slice(0,10).map(x=>x.symbol),Array.from({length:10},(_,i)=>`C${i}`));
+  assert.deepEqual(result.allocations[10],{symbol:'OTHER',name:'Other holdings (2)',valueUsd:2.5,pct:2.5/result.totalUsd*100});
+  assert.equal(result.stableSharePct,2/result.totalUsd*100);assert.equal(result.dustCount,1);
+  assert.ok(Math.abs(result.hhi-holdings.reduce((sum,x)=>sum+(x.valueUsd/result.totalUsd)**2,0))<1e-12);
+});
+
+test('news text removes markup, decodes entities, collapses whitespace, and caps length',()=>{
+  assert.equal(cleanNewsText('<p>BTC &amp; ETH&#39;s &lt;move&gt;&nbsp;now</p>'),'BTC & ETH\'s now');
+  assert.equal(cleanNewsText('a'.repeat(241)),'a'.repeat(239)+'…');
+  assert.equal(cleanNewsText('&#x1F4B0; &#65; &quot;x&quot; &apos;y&apos;'),'💰 A "x" \'y\'');
+  assert.equal(cleanNewsText('&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;'),'alert(1)');
+});
+
+test('chart parsing downsamples evenly and exchange breadth uses distinct named venues',()=>{
+  const series=chartSeries({result:Array.from({length:100},(_,i)=>[i,100+i,0,0])});
+  assert.equal(series.length,48);assert.deepEqual(series[0],{t:0,price:100});assert.deepEqual(series.at(-1),{t:99,price:199});
+  assert.deepEqual(chartSeries([[1,2],['x',3],[3,'bad']]),[{t:1,price:2}]);
+  assert.deepEqual(exchangeBreadth([{exchange:'A',price:10},{exchange:'A',price:11},{exchange:'B',price:12},{exchange:'C',price:'13'},{exchange:'D',price:'unavailable'}]),{exchanges:4,spreadPct:300/11.5});
+  assert.equal(exchangeBreadth([{exchange:'A',price:10}]).spreadPct,null);
+});
+
+test('address truncation and demo provenance stay explicit',()=>{
+  assert.equal(truncateAddress('0x1234567890abcdef'),'0x1234…cdef');
+  assert.equal(truncateAddress('short'),'short');
+  assert.equal(syntheticDataShown({coins:[],items:[]}),false);assert.equal(syntheticDataShown({items:[{title:'Demo'}]}),true);
+  assert.deepEqual(briefProvenance(true),{headline:'Demo dataset — synthetic data',source:'Synthetic demo dataset',freshness:'Demo dataset · fixed sample values, not current market data'});
+});
+
+test('response mode never marks demo-traced output as live',()=>{
+  assert.deepEqual(responseMode({liveData:true,trace:[{status:'demo'}]}),{synthetic:true,liveData:false});
+  assert.deepEqual(responseMode({liveData:true,trace:[{status:'ok'},{status:'unavailable'}]}),{synthetic:false,liveData:true});
+  assert.deepEqual(responseMode({synthetic:true,liveData:true,trace:[{status:'ok'}]}),{synthetic:true,liveData:false});
+});
+
+test('MCP initialize echoes protocol version and exposes the tool contract',async()=>{
+  const initialized=await dispatchMcp({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25'}},()=>{});
+  assert.deepEqual(initialized.result,{protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'coinbrief',version:'1.1.0'}});
+  for(const version of ['2025-03-26','2025-06-18','2024-11-05'])assert.equal((await dispatchMcp({jsonrpc:'2.0',id:10,method:'initialize',params:{protocolVersion:version}},()=>{})).result.protocolVersion,version);
+  const listing=await dispatchMcp({jsonrpc:'2.0',id:2,method:'tools/list'},()=>{});
+  assert.deepEqual(listing.result.tools,MCP_TOOLS);assert.deepEqual(MCP_TOOLS.map(tool=>tool.name),['market_pulse','market_sentiment','coin_brief','wallet_xray']);
+});
+
+test('MCP calls dispatch through the injected runner and return structured content',async()=>{
+  const calls=[];const runner=async(name,args)=>{calls.push([name,args]);return {intent:name,synthetic:true,liveData:false};};
+  const response=await dispatchMcp({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'coin_brief',arguments:{question:'market overview'}}},runner);
+  assert.deepEqual(calls,[['coin_brief',{question:'market overview'}]]);
+  assert.deepEqual(response.result.structuredContent,{intent:'coin_brief',synthetic:true,liveData:false});
+  assert.equal(response.result.content[0].text,JSON.stringify(response.result.structuredContent));assert.equal(response.result.isError,false);
+});
+
+test('MCP reports tool failures, protocol errors, and notifications distinctly',async()=>{
+  const failed=await dispatchMcp({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'market_pulse',arguments:{}}},async()=>{throw new Error('upstream unavailable');});
+  assert.equal(failed.result.isError,true);assert.equal(failed.result.content[0].text,'upstream unavailable');
+  const unknownTool=await dispatchMcp({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'not_real',arguments:{}}},()=>{});
+  assert.equal(unknownTool.result.isError,true);
+  assert.equal((await dispatchMcp({jsonrpc:'2.0',id:6,method:'tools/call',params:{name:'coin_brief',arguments:{}}},()=>{})).error.code,-32602);
+  assert.equal((await dispatchMcp({jsonrpc:'2.0',id:7,method:'not/method'},()=>{})).error.code,-32601);
+  assert.equal(await dispatchMcp({jsonrpc:'2.0',method:'notifications/initialized'},()=>{}),null);
+  let reached=false;
+  assert.equal(await dispatchMcp({jsonrpc:'2.0',method:'tools/call',params:{name:'market_pulse',arguments:{}}},()=>{reached=true;}),null);
+  assert.equal(await dispatchMcp({jsonrpc:'2.0',method:'notifications/cancelled',params:{}},()=>{}),null);
+  assert.equal(reached,false);
+  assert.equal((await dispatchMcp({jsonrpc:'2.0',id:12,method:'tools/call',params:{name:'coin_brief',arguments:{question:'x'.repeat(501)}}},()=>{})).error.code,-32602);
+  assert.equal((await dispatchMcp({jsonrpc:'2.0',id:13,method:'tools/call',params:{name:'wallet_xray',arguments:{address:'a'.repeat(101)}}},()=>{})).error.code,-32602);
+  assert.match((await dispatchMcp({jsonrpc:'2.0',id:14,method:'tools/call',params:{name:'wallet_xray',arguments:{address:'word '.repeat(12).trim()}}},()=>{})).error.message,/Never enter/);
+  assert.deepEqual((await dispatchMcp({jsonrpc:'2.0',id:8,method:'ping'},()=>{})).result,{});
+});
+
+test('brief rate limit allows 20 requests per IP and resets after one minute',()=>{const ip='rate-limit-test-ip';for(let i=0;i<20;i++)assert.equal(allowsBriefRequest(ip,1_000),true);assert.equal(allowsBriefRequest(ip,1_000),false);assert.equal(allowsBriefRequest(ip,61_000),true);});
+test('wallet x-ray requests consume four shared rate tokens',()=>{const ip='wallet-rate-limit-test-ip';assert.equal(allowsBriefRequest(ip,5_000,4),true);for(let i=0;i<16;i++)assert.equal(allowsBriefRequest(ip,5_000),true);assert.equal(allowsBriefRequest(ip,5_000),false);});
+
+async function withUpstream(fetchMock, run) {
+  const priorFetch=globalThis.fetch, priorKey=process.env.COINSTATS_API_KEY;
+  clearLiveRequestCache(); process.env.COINSTATS_API_KEY='test-key'; globalThis.fetch=fetchMock;
+  try { return await run(); }
+  finally { globalThis.fetch=priorFetch; if(priorKey===undefined)delete process.env.COINSTATS_API_KEY;else process.env.COINSTATS_API_KEY=priorKey;clearLiveRequestCache(); }
+}
+const jsonResponse = value => ({ok:true,status:200,json:async()=>value});
+const recent = Date.now()-60_000;
+
+test('buildBrief keeps partial sentiment live, counts only recent timestamped headlines, and caches successful requests',async()=>{
+  const calls=[];
+  await withUpstream(async url=>{
+    calls.push(String(url)); const path=new URL(url).pathname;
+    if(path.endsWith('/insights/fear-and-greed'))return jsonResponse({now:{value:61,value_classification:'Greed'}});
+    if(path.endsWith('/bullish'))return jsonResponse([{title:'recent',publishedAt:recent},{title:'old',date:recent-25*60*60*1000}]);
+    if(path.endsWith('/bearish'))return jsonResponse([{title:'recent bear',timestamp:Math.floor(recent/1000)}]);
+    if(path.endsWith('/trending'))return jsonResponse([{title:'Trending headline'}]);
+    throw Error('unexpected');
+  },async()=>{
+    const first=await buildBrief({question:'market sentiment'});
+    assert.equal(first.liveData,true);assert.equal(first.synthetic,false);
+    assert.ok(first.findings.some(x=>x.includes('1 bullish vs 1 bearish')));
+    assert.ok(first.findings.some(x=>x.includes('balance 0%')));
+    assert.ok(first.findings.some(x=>x.includes('in the last 24h')));
+    assert.ok(first.metrics.find(x=>x.label==='Headline balance').sub.includes('in the last 24h'));
+    assert.equal(calls.length,4);
+    const second=await buildBrief({question:'market sentiment'});assert.equal(calls.length,4);assert.equal(second.liveData,true);
+  });
+});
+
+test('sentiment adds one-sided count caveat and cleans trending news text',async()=>withUpstream(async url=>{
+  const path=new URL(url).pathname;
+  if(path.endsWith('/insights/fear-and-greed'))return jsonResponse({now:{value:50}});
+  if(path.endsWith('/bullish'))return jsonResponse([{title:'up',publishedAt:recent}]);
+  if(path.endsWith('/bearish'))return jsonResponse([]);
+  if(path.endsWith('/trending'))return jsonResponse([{title:'<b>Clean &amp; clear</b>',description:'<p>It&#39;s &lt;great&gt;</p>'}]);
+  throw Error('unexpected');
+},async()=>{
+  const brief=await buildBrief({question:'market sentiment'});
+  assert.ok(brief.findings.some(x=>x.includes('feed cadence or classification')));
+  assert.ok(brief.findings.some(x=>x.includes('Top trending headline: Clean & clear — It\'s')));
+  assert.ok(!brief.findings.some(x=>/<\/?\w+>/.test(x)));
+}));
+
+test('expanded stablecoin symbols are excluded from movers and pulse candidates',async()=>{
+  for(const symbol of ['USDT','USDC','DAI','USDE','FDUSD','TUSD','PYUSD','USDS','USDF','USDG','USD1','EURC','BUSD','GUSD','LUSD','FRAX'])
+    assert.equal(STABLECOIN_SYMBOLS.has(symbol.toLowerCase().toUpperCase()),true);
+  const coins=[{id:'usds',name:'USDS',symbol:'USDS',price:1,priceChange1d:40},{id:'bitcoin',name:'Bitcoin',symbol:'BTC',price:10,priceChange1d:4},{id:'ethereum',name:'Ethereum',symbol:'ETH',price:10,priceChange1d:-3}];
+  await withUpstream(async url=>{
+    const path=new URL(url).pathname;
+    if(path.endsWith('/coins'))return jsonResponse(coins);
+    if(path.endsWith('/markets'))return jsonResponse({marketCap:100,volume:10,btcDominance:50,marketCapChange:1});
+    if(path.endsWith('/insights/fear-and-greed'))return jsonResponse({now:{value:50}});
+    throw Error('unexpected');
+  },async()=>{
+    const movers=await buildBrief({question:'top movers'});
+    assert.ok(!movers.findings.some(x=>x.includes('USDS')));
+    const pulse=await getMarketPulse();
+    assert.equal(pulse.topGainer.symbol,'BTC');assert.equal(pulse.topLoser.symbol,'ETH');
+  });
+});
+
+test('buildBrief omits balance when news timestamps are unusable and names partial sources',async()=>withUpstream(async url=>{
+  const path=new URL(url).pathname;
+  if(path.endsWith('/insights/fear-and-greed'))return jsonResponse({now:{value:55}});
+  if(path.endsWith('/bullish'))return jsonResponse([{title:'no date'}]);
+  if(path.endsWith('/bearish'))return jsonResponse([{title:'also no date'}]);
+  if(path.endsWith('/trending'))return jsonResponse([{title:'trend'}]);
+  throw Error('unexpected');
+},async()=>{
+  const brief=await buildBrief({question:'market sentiment'});
+  assert.equal(brief.liveData,true);assert.equal(brief.synthetic,false);
+  assert.ok(brief.findings.some(x=>x.includes('Headline balance unavailable')));
+  assert.equal(brief.metrics.some(x=>x.label==='Headline balance'),false);
+}));
+
+test('buildBrief reports partial sentiment without adding demo values when news requests fail',async()=>withUpstream(async url=>{
+  const path=new URL(url).pathname;
+  if(path.endsWith('/insights/fear-and-greed'))return jsonResponse({now:{value:48,value_classification:'Fear'}});
+  throw Error('news offline');
+},async()=>{
+  const brief=await buildBrief({question:'market sentiment'});
+  assert.equal(brief.liveData,true);assert.equal(brief.synthetic,false);
+  assert.ok(brief.findings.some(x=>x.includes('Partial live data:')));
+  assert.ok(brief.findings.some(x=>x.includes('news/type/bullish unavailable')));
+  assert.equal(brief.findings.some(x=>x.includes('Demo')),false);
+  assert.deepEqual(brief.metrics.map(x=>x.label),['Fear & Greed']);
+}));
+
+test('buildBrief all-fail sentiment is explicitly synthetic and wallet failures do not invent holdings',async()=>withUpstream(async()=>{throw Error('offline');},async()=>{
+  const sentiment=await buildBrief({question:'market sentiment'});
+  assert.equal(sentiment.synthetic,true);assert.equal(sentiment.liveData,false);
+  assert.ok(sentiment.findings.some(x=>x.includes('Demo sample')));
+  assert.equal(sentiment.metrics.some(x=>x.label==='Headline balance'),false);
+  const wallet=await buildBrief({question:'wallet x-ray',address:'0x'+'a'.repeat(40)});
+  assert.equal(wallet.liveData,false);assert.equal(wallet.allocations,null);
+  assert.ok(wallet.findings.some(x=>x.includes('No demo holdings were substituted')));
+}));
+
+test('buildBrief renders missing metrics as unavailable and accepts markets object payloads',async()=>withUpstream(async url=>{
+  const path=new URL(url).pathname;
+  if(path.endsWith('/markets'))return jsonResponse({marketCap:123456});
+  throw Error('offline');
+},async()=>{
+  const brief=await buildBrief({question:'market overview'});
+  assert.equal(brief.liveData,true);
+  assert.equal(brief.metrics.find(x=>x.label==='Market cap').value,'$123,456.00');
+  assert.equal(brief.metrics.find(x=>x.label==='24h volume').value,'Unavailable');
+  assert.ok(!brief.findings.some(x=>x.includes('unavailable%')));
+  assert.match(brief.findings.find(x=>x.startsWith('Regime label')),/market cap change unavailable/);
+}));
+
+test('buildBrief renders null coin numbers as unavailable rather than zero',async()=>withUpstream(async url=>{
+  const parsed=new URL(url);
+  if(parsed.pathname==='/v1/coins/bitcoin')return jsonResponse({id:'bitcoin',name:'Bitcoin',symbol:'BTC',price:null,priceChange1d:null,marketCap:null});
+  if(parsed.pathname.includes('/charts'))return jsonResponse([]);
+  if(parsed.pathname==='/v1/tickers/markets')return jsonResponse([]);
+  throw Error('unexpected');
+},async()=>{
+  const brief=await buildBrief({question:'bitcoin price'});
+  assert.equal(brief.liveData,true);
+  assert.match(brief.findings[0],/Unavailable/);
+  assert.ok(!brief.findings[0].includes('$0.00'));
+  assert.equal(brief.metrics[0].value,'Unavailable');
+}));
+
+test('watchlist risk caps upstream coin requests at eight and reports truncation',async()=>withUpstream(async url=>{
+  const parsed=new URL(url);const id=parsed.pathname.split('/').at(-1);
+  return jsonResponse({id,name:id,symbol:id.toUpperCase(),price:1,marketCap:100,priceChange1d:1});
+},async()=>{
+  const ids=Array.from({length:10},(_,i)=>`asset-${i}`);
+  const brief=await buildBrief({question:'portfolio risk',watchlist:ids});
+  assert.equal(brief.trace.length,8);assert.equal(brief.coins.length,8);
+  assert.ok(brief.findings.some(x=>x.includes('truncated to the first 8')));
+}));
+
+test('wallet request trims address and bypasses the live cache',async()=>{
+  const calls=[];
+  await withUpstream(async url=>{calls.push(String(url));throw Error('offline');},async()=>{
+    const address='  0x'+'a'.repeat(40)+'  ';
+    await buildBrief({question:'wallet x-ray',address});
+    await buildBrief({question:'wallet x-ray',address});
+  });
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(url=>decodeURIComponent(url).includes('address=0x'+'a'.repeat(40))));
+});
