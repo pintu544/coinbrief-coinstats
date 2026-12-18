@@ -1,0 +1,6 @@
+spec/
+STATUS*
+.env*
+node_modules/
+.next/
+.vercel
