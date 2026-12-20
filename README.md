@@ -1,5 +1,7 @@
 # CoinBrief
 
+**Live demo:** https://coinbrief-coinstats.vercel.app
+
 [![CoinStats API](https://img.shields.io/badge/CoinStats-API%20docs-1f674e)](https://docs.coinstats.app/)
 
 A rule-based market briefing prototype. Ask a plain language question, inspect the CoinStats tool trace, and export the resulting brief. Without `COINSTATS_API_KEY`, supported market briefs use labelled synthetic examples. Wallet lookups stay empty in demo mode and never substitute sample holdings for a real address.
